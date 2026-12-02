@@ -1,40 +1,48 @@
 <div align="center">
 
-# `NO-DP4A` #
-*An instruction-interleaved PTX eidolon of `dp4a`.*
+# `no-dp4a`
+
+Single-header CUDA primitives for 8-bit dot products and horizontal byte sums on GPUs without native `dp4a` (`sm_60` / GP100).
 
 <img src="assets/banner.png" width="420" alt="no-dp4a">
 
-### Exegesis
-*Why do you think `vmad` is slow?
-<br>Ask it the right way and it opens its pretty little mouth wider.*
-
-### For Nerds
-
-`VMAD.S16` runs `2x` faster than `VMAD.S8`, while pure `S16` bottlenecks on `PRMT`.<br>
-A `3:1` mix clears the jam, unused unpacks DCE away, and `VABSDIFF4` sums 4 bytes in one op.
 </div>
+
+## How It Works
+
+- On `sm_60`, `VMAD.S16` runs at 2x the throughput of `VMAD.S8`, while pure `S16` unpacking bottlenecks on `PRMT`.
+- `no_dp4a_gemv` uses 1 `PRMT`/word (`2x VMAD.S8 + 2x VMAD.S16`) for decode; `no_dp4a_gemm` balances 8 bytes `3:1` (`6x VMAD.S16 + 2x VMAD.S8`) for tiled prefill.
+- `no_dp4a_unpack` pre-unpacks operands into `no_dp4a_vec`; unused fields are eliminated at compile time.
+- Horizontal byte sums use `VABSDIFF4` (`+512` bias per signed 4-byte word, cancelled once at the end).
+
+## Usage
 
 ```cuda
 #include "no_dp4a.cuh"
 
-acc = no_dp4a_gemv(a, b, acc);           // decode  - light 1 PRMT/word
-acc = no_dp4a_gemm(a0, b0, a1, b1, acc); // prefill - 3:1 S16/S8 across 8 bytes
-sum = no_dp4a_sum4_s8(a);                // sum     - single VABSDIFF4
+int acc = no_dp4a_gemv(a, b, acc);           // decode  - 1 PRMT/word
+acc     = no_dp4a_gemm(a0, b0, a1, b1, acc); // prefill - 3:1 S16/S8 over 8 bytes
 
-// loop reuse - unused lanes vanish at compile time
+// Pre-unpack once for inner-loop reuse (unused lanes DCE away)
 no_dp4a_vec u0 = no_dp4a_unpack(b0);
 no_dp4a_vec u1 = no_dp4a_unpack(b1);
+acc = no_dp4a_gemm(a0, u0, a1, u1, acc);     // also supported by no_dp4a_gemv
 
-acc = no_dp4a_gemm(a0, u0, a1, u1, acc); // works in no_dp4a_gemv too
+// Horizontal byte sums (replace dp4a(x, 0x01010101) zero-point sums)
+int s8  = no_dp4a_sum8_s8(a0, a1);
+int s16 = no_dp4a_sum16_s8(a0, a1, a2, a3);
 ```
 
-<div align="center">
+## API
 
-### In Practice
-`no_dp4a_gemv` - quantized decode (`MMVQ`) and vector FlashAttention.<br>
-`no_dp4a_gemm` - shared-memory prefill tiles (`MMQ`) with unpacked `Q8` reuse.<br>
-`no_dp4a_sum4_s8` - `K`-quant zero-point sums in place of `dp4a(x, 0x01010101)`.
+| Function | Description |
+| --- | --- |
+| `no_dp4a_unpack` | Pre-unpack `int8x4` into `no_dp4a_vec` (`raw`, `lo`, `hi`) for loop reuse |
+| `no_dp4a_gemv` | 4-byte / 8-byte signed dot-accumulate (`2x VMAD.S8 + 2x VMAD.S16` per word) |
+| `no_dp4a_gemm` | 8-byte signed dot-accumulate (`6x VMAD.S16 + 2x VMAD.S8`, `3:1` pipe balance) |
+| `no_dp4a_sum4_u8` | 1-instruction `VABSDIFF4` unsigned 4-byte horizontal sum |
+| `no_dp4a_sum4_s8_acc` | Biased signed 4-byte accumulate (`+512` bias per call via `XOR 0x80808080`) |
+| `no_dp4a_sum8_s8` | Signed 8-byte horizontal sum (`2x VABSDIFF4 - 1024`) |
+| `no_dp4a_sum16_s8` | Signed 16-byte horizontal sum (`4x VABSDIFF4 - 2048`) |
 
-<sub>A small piece of My greatness / <a href="include/no_dp4a.cuh"><code>include/no_dp4a.cuh</code></a> / MIT</sub>
-</div>
+Header: [include/no_dp4a.cuh](include/no_dp4a.cuh) | License: [MIT](LICENSE)
